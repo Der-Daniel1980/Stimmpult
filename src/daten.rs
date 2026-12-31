@@ -4,13 +4,20 @@ use crate::motor::Wunsch;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Einstellungen {
     pub mikrofon: Option<String>,
     pub ausgabe: Option<String>,
     pub mithoer_geraet: Option<String>,
     pub regler: Regler,
+    pub automatisch_aktualisieren: bool,
+}
+
+impl Default for Einstellungen {
+    fn default() -> Self {
+        Einstellungen { mikrofon: None, ausgabe: None, mithoer_geraet: None, regler: Regler::default(), automatisch_aktualisieren: true }
+    }
 }
 
 impl Einstellungen {
@@ -87,6 +94,7 @@ mod tests {
     fn einstellungen_ueberstehen_neue_felder() {
         let e: Einstellungen = serde_json::from_str(r#"{"mikrofon":"x","regler":{"komp_db":-33.0}}"#).unwrap();
         assert_eq!(e.mikrofon.as_deref(), Some("x"));
+        assert!(e.automatisch_aktualisieren);
         assert_eq!(e.regler, Regler { komp_db: -33.0, ..Default::default() });
         let hin = serde_json::to_vec(&e).unwrap();
         assert_eq!(serde_json::from_slice::<Einstellungen>(&hin).unwrap(), e);

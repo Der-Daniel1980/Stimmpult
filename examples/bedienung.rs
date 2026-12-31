@@ -136,9 +136,28 @@ fn main() {
     h.klick(1034.0, 137.0);
     pruefe("Mithören wieder aus", !h.app.motor.wunsch().mithoeren);
 
+    // Einstellungsmenü: Schalter suchen und einmal aus- und wieder einschalten
+    let mut treffer = None;
+    h.klick(975.0, 28.0);
+    h.warten(0.3);
+    for y in (60..130).step_by(6) {
+        h.klick(700.0, y as f32);
+        if !h.app.automatisch {
+            treffer = Some(y as f32);
+            break;
+        }
+    }
+    pruefe("Einstellungen: automatisch aktualisieren aus", treffer.is_some());
+    if let Some(y) = treffer {
+        h.klick(700.0, y);
+    }
+    pruefe("Einstellungen: automatisch aktualisieren wieder an", h.app.automatisch);
+    h.klick(700.0, treffer.unwrap_or(0.0));
+    h.klick(500.0, 740.0);
+
     let stand = h.app.regler;
     drop(h);
-    pruefe("Einstellungen überstehen den Neustart", daten::laden().regler == stand);
+    pruefe("Einstellungen überstehen den Neustart", daten::laden().regler == stand && !daten::laden().automatisch_aktualisieren);
     let _ = std::fs::remove_dir_all(ordner);
     println!("{}", if gut { "ALLES OK" } else { "FEHLER GEFUNDEN" });
     std::process::exit(if gut { 0 } else { 1 });

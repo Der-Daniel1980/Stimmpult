@@ -1,6 +1,6 @@
 [package]
 name = "stimmpult"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Der-Daniel1980/Stimmpult"
@@ -12,6 +12,15 @@ nnnoiseless = { version = "0.5", default-features = false }
 rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+ureq = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[features]
+# Nur für Prüfbauten: andere Update-Adresse, Versionsnummer und absichtliche Startfehler
+testbau = []
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18"

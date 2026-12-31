@@ -2,13 +2,16 @@ use crate::audio::{Geraet, Liste};
 use crate::daten::{self, Einstellungen};
 use crate::dsp::{BAENDER, RATE, Regler, VORLAGEN, faktor_zu_db, filter};
 use crate::motor::{ANALYSE, AUFNAHME_SEKUNDEN, Lage, Modus, Motor, Wunsch};
+use crate::update::{self, Lage as Update, Updater};
 use eframe::egui::{self, *};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const GRUND: Color32 = Color32::from_rgb(20, 23, 29);
 const KARTE: Color32 = Color32::from_rgb(30, 34, 42);
 const RAND: Color32 = Color32::from_rgb(48, 54, 66);
+const KNOPF: Color32 = Color32::from_rgb(44, 50, 61);
 const TEXT: Color32 = Color32::from_rgb(226, 230, 238);
 const LEISE: Color32 = Color32::from_rgb(150, 158, 174);
 const AKZENT: Color32 = Color32::from_rgb(74, 196, 176);
@@ -54,6 +57,15 @@ pub struct App {
     spektrum: Vec<f32>,
     gezogen: Option<usize>,
     meldung: Option<(String, bool)>,
+    pub automatisch: bool,
+    pub update: Updater,
+    /// Nach dem Schließen soll das Update eingespielt und neu gestartet werden
+    pub neustart: Arc<AtomicBool>,
+    /// Sobald das Update geladen ist, gleich einspielen
+    gleich: bool,
+    takte: u32,
+    /// Kurze Nachricht oben, etwa „Aktualisiert auf Version 1.2.3“
+    nachricht: Option<(String, bool, Instant)>,
 }
 
 impl App {
@@ -62,6 +74,7 @@ impl App {
         App {
             motor: Motor::starten(e.regler, e.wunsch()),
             regler: e.regler,
+            automatisch: e.automatisch_aktualisieren,
             gesichert: e,
             geaendert: None,
             ein: Pegel { wert: -90.0, ..Default::default() },
@@ -71,12 +84,17 @@ impl App {
             spektrum: vec![-100.0; ANALYSE / 2],
             gezogen: None,
             meldung: None,
+            update: Updater::ruhend(),
+            neustart: Default::default(),
+            gleich: false,
+            takte: 0,
+            nachricht: None,
         }
     }
 
     fn stand(&self) -> Einstellungen {
         let w = self.motor.wunsch();
-        Einstellungen { mikrofon: w.ein, ausgabe: w.aus, mithoer_geraet: w.mithoer_geraet, regler: Regler { original: false, ..self.regler } }
+        Einstellungen { mikrofon: w.ein, ausgabe: w.aus, mithoer_geraet: w.mithoer_geraet, regler: Regler { original: false, ..self.regler }, automatisch_aktualisieren: self.automatisch }
     }
 
     fn sichern(&mut self, sofort: bool) {
@@ -120,6 +138,22 @@ impl App {
         self.aus.neu(faktor_zu_db(g.aus.holen()), dt);
         self.komp = g.komp.holen().max(self.komp - 40.0 * dt);
         self.limit = g.limit.holen().max(self.limit - 40.0 * dt);
+        // Beim zweiten Durchlauf steht das Fenster: Das wartende Vorgängerprogramm darf gehen
+        self.takte = self.takte.saturating_add(1);
+        if self.takte == 2 {
+            self.nachricht = self.update.lebenszeichen().map(|(t, gut)| (t, gut, Instant::now()));
+        }
+        if self.gleich {
+            match self.update.lage() {
+                Update::Bereit(_) if self.motor.aufnahme().0 != Modus::Nimmt => {
+                    self.gleich = false;
+                    self.neustart.store(true, Relaxed);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Update::Fehler(_) => self.gleich = false,
+                _ => (),
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(33));
     }
 
@@ -160,8 +194,89 @@ impl App {
                 if ui.add(b).on_hover_text("Schaltet die Bearbeitung zum Vergleichen aus und wieder ein.\nDas gilt auch für das, was Discord bekommt.").clicked() {
                     self.regler.original ^= true;
                 }
+                self.einstellungen(ui);
+                self.neuigkeit(ui);
             });
         });
+    }
+
+    fn einstellungen(&mut self, ui: &mut Ui) {
+        let nur_aussen = containers::menu::MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        let (_knopf, _) = containers::menu::MenuButton::new("Einstellungen").config(nur_aussen).ui(ui, |ui| {
+            ui.set_width(330.0);
+            ui.label(RichText::new(format!("Stimmpult {}", update::eigene_version())).strong());
+            let tipp = "Sucht nach dem Start und dann einmal am Tag bei GitHub nach einer neuen Version.\nEingespielt wird sie erst beim nächsten Start, nie während du sprichst.";
+            if ui.checkbox(&mut self.automatisch, "Automatisch aktualisieren").on_hover_text(tipp).changed() {
+                self.update.automatisch(self.automatisch);
+            }
+            let lage = self.update.lage();
+            let beschaeftigt = matches!(lage, Update::Sucht | Update::Laedt(..));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!beschaeftigt, Button::new("Jetzt suchen").fill(KNOPF)).clicked() {
+                    self.update.suchen();
+                }
+                if let Update::Verfuegbar(_) | Update::Bereit(_) = lage {
+                    self.aktualisieren(ui, "Jetzt aktualisieren");
+                }
+            });
+            let (t, f) = match &lage {
+                Update::Ruhe => (String::new(), LEISE),
+                Update::Sucht => ("Suche läuft …".into(), LEISE),
+                Update::Aktuell => ("Das ist die neueste Version.".into(), AKZENT),
+                Update::Verfuegbar(v) => (format!("Version {v} ist da."), AKZENT),
+                Update::Laedt(v, n) => (format!("Version {v} wird geladen: {:.1} MB", *n as f32 / 1e6), LEISE),
+                Update::Bereit(v) if self.automatisch => (format!("Version {v} ist bereit und kommt beim nächsten Start."), AKZENT),
+                Update::Bereit(v) => (format!("Version {v} ist bereit."), AKZENT),
+                Update::Hinweis(v) => (format!("Version {v} ist da. Dieser Ordner lässt sich nicht ändern, bitte selbst laden:"), GELB),
+                Update::Fehler(e) => (e.clone(), GELB),
+            };
+            if !t.is_empty() {
+                ui.add(Label::new(RichText::new(t).color(f)).wrap());
+            }
+            if matches!(lage, Update::Hinweis(_)) {
+                ui.hyperlink_to("Neue Version bei GitHub", update::SEITE);
+            }
+        });
+        #[cfg(feature = "testbau")]
+        if std::env::var_os("STIMMPULT_TESTMENUE").is_some() {
+            Popup::open_id(ui.ctx(), Popup::default_response_id(&_knopf));
+        }
+    }
+
+    fn aktualisieren(&mut self, ui: &mut Ui, text: &str) {
+        let nimmt = self.motor.aufnahme().0 == Modus::Nimmt;
+        let k = ui.add_enabled(!nimmt && !self.gleich, Button::new(RichText::new(text).color(AKZENT)).fill(KNOPF));
+        let k = k.on_hover_text("Startet Stimmpult neu. Discord hört dich dabei ein paar Sekunden nicht.");
+        if k.on_disabled_hover_text("Geht erst nach der Testaufnahme").clicked() {
+            self.gleich_aktualisieren();
+        }
+    }
+
+    /// Lädt das Update, falls nötig, und startet danach neu
+    pub fn gleich_aktualisieren(&mut self) {
+        self.gleich = true;
+        if let Update::Verfuegbar(v) = self.update.lage() {
+            self.update.laden(v);
+        }
+    }
+
+    /// Oben neben den Einstellungen: was gerade wichtig ist
+    fn neuigkeit(&mut self, ui: &mut Ui) {
+        if let Some((t, gut, seit)) = &self.nachricht {
+            let dauer = if *gut { 8 } else { 20 };
+            if seit.elapsed() < Duration::from_secs(dauer) {
+                ui.label(RichText::new(t).color(if *gut { AKZENT } else { GELB }));
+                return;
+            }
+            self.nachricht = None;
+        }
+        match self.update.lage() {
+            Update::Bereit(v) => self.aktualisieren(ui, &format!("Auf {v} aktualisieren")),
+            Update::Hinweis(v) => {
+                ui.hyperlink_to(format!("Version {v} ist da"), update::SEITE);
+            }
+            _ => (),
+        }
     }
 
     fn geraete(&mut self, ui: &mut Ui) {
@@ -486,8 +601,8 @@ fn stil(ctx: &egui::Context) {
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = CornerRadius::same(5);
         }
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 50, 61);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(44, 50, 61);
+        v.widgets.inactive.weak_bg_fill = KNOPF;
+        v.widgets.inactive.bg_fill = KNOPF;
         s.spacing.button_padding = vec2(9.0, 4.0);
         s.spacing.interact_size.y = 24.0;
         for (_, f) in s.text_styles.iter_mut() {
